@@ -28,12 +28,45 @@ DDR <-HP0-> Xilinx AXI DMA <--AXI-Stream 64b-->  axis_dma_if
   - `TRUNC_K`: drop partial-product columns below K, plus gated mean compensation (default 3).
   - `ENC_AG`: lowest N Booth groups use a no-2x encoder (default 0). `0,0` is exact.
 - Padding is done in software (tile is copied zero-padded); stride-1 convs only (all YOLOv3-tiny convs).
-  Route, upsample and YOLO decode run on the PS (`sw/ps_layers.c`).
+  Route and upsample run on the PS (`sw/ps_layers.c`); YOLO decode is planned for the PS but not implemented yet.
 - Capacity (change `IN_AW/WGT_AW/OUT_AW` and `ACCEL_*_WORDS` together): input 4096, weights 8192, output 4096 64-bit words, M <= 1024.
   `sw/accel.c` tiles layers accordingly. Estimated ~40 of 60 BRAM36 on the Z-7010.
 
 Memory map and register fields are documented at the top of `rtl/yolo_conv_accel_top.sv`.
 Weight buffer word `(og*RB + rb)*8 + k` has byte `n` = `W[og*8+n][ky][kx][cg*8+k]`, `rb = (ky*K+kx)*Cin/8 + cg`.
+
+## Hardware / software partition
+
+On the accelerator (PL):
+
+| Part | Where |
+|---|---|
+| Conv, all stride-1 (3x3 and 1x1), 8x8 weight-stationary systolic array of approximate Booth radix-4 PEs | `conv_core`, `systolic_array`, `pe`, `booth_r4_mult` |
+| im2col address generation, 8 channels per cycle | `im2col_gen` |
+| INT32 accumulation, bias injected on the first reduction block | acc BRAM in `conv_core` |
+| Leaky/ReLU, rounding shift, int8 saturation | `post_process` |
+| 2x2 max-pool, stride 1 or 2, in place on the output RAM | `maxpool_unit` |
+| Layer sequencing | `conv_ctrl` |
+| AXI-Lite registers and buffer windows | `yolo_conv_accel_top` |
+| AXI-Stream data path to/from the DMA | `axis_dma_if` |
+| BRAM wrappers | `mem_wrappers` |
+
+On the PS (ARM):
+
+| Part | Where |
+|---|---|
+| Padding, tiling to fit the buffers, register/DMA programming, polling | `sw/accel.c`, `sw/axi_dma.c` |
+| Upsample 2x | `upsample2x_nhwc` in `sw/ps_layers.c` |
+| Route/concat (with shift to align scales) | `concat_nhwc` in `sw/ps_layers.c` |
+| Max-pool software fallback | `maxpool_nhwc` in `sw/ps_layers.c` |
+| Self-test against an exact C model | `sw/main.c` |
+
+Not implemented yet:
+- Image pre-processing (resize, letterbox, int8 quantisation).
+- YOLO decode (sigmoid, anchor/box decoding) and NMS.
+- A full network driver running YOLOv3-tiny layer by layer (`main.c` only tests random single layers).
+
+Offline on the PC (`tools/`): dataset conversion, Darknet training, INT8 quantisation/export, approximation-error study.
 
 ## Flow
 
